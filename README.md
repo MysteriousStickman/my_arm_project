@@ -174,12 +174,12 @@ ros2 run tf2_ros tf2_echo base_link gripper_center
 所有调速入口集中在本项目的 `my_robot.launch.py`；厂家驱动的启动同步改动见下文。
 
 - 控制速度参数：
-    - `velocity_scaling_factor`：速度缩放比例，范围 `(0.0, 1.0]`。项目默认 `0.05`，表示使用各关节速度上限的 5%。
+    - `velocity_scaling_factor`：速度缩放比例，范围 `(0.0, 1.0]`。项目默认 `0.05`，表示使用各关节速度上限的 5%；真机初次调试可设为 `0.01`，最大为 `1.0`。`0.01` 是推荐的低速调试值，不是代码规定的最小值。
         - `velocity_scaling_factor` 由 `my_robot.launch.py` 传给 `commander_node`，Commander 同时应用到 `arm` 和 `gripper` 规划组。
-    - `speed_deg_s` 只用于真机，单位为 `deg/s`。本项目的 bringup 将它作为 `default_speed_deg_s` 硬件参数传给厂家插件；厂家插件使用同一个速度控制六个机械臂关节。项目默认 `5.0`，低于约 `4.39 deg/s` 的值会被驱动抬至下限，日志参数不等于实际运动速度。
+    - `speed_deg_s` 只用于真机，单位为 `deg/s`。本项目的 bringup 将它作为 `default_speed_deg_s` 硬件参数传给厂家插件；厂家插件使用同一个速度控制六个机械臂关节。项目默认 `5.0`，驱动将其限制在约 `4.39～439.45 deg/s`，并按步长换算为协议值；超出范围会被截断。`439.45` 是驱动参数的上限，不代表真机安全速度或实测最大速度。
     - 两者关系: 
         - `velocity_scaling_factor`是moveit规划的速度缩放比例，各关节规划速度上限为其 max_velocity 乘以该缩放比例。
-        - `speed_deg_s`是真机最大速度。
+        - `speed_deg_s` 是发送给真机驱动的关节速度参数，并不代表实际运动速度。
         - 要求：**真机硬件速度上限应覆盖 MoveIt 规划轨迹中的最大关节速度，避免硬件速度限制低于规划速度**。
 - 其他说明：
     - `moveit_config/config/joint_limits.yaml` 中的 `max_velocity` 是各关节绝对规划上限，不作为日常调速旋钮。旋转关节单位是 `rad/s`，直线移动的 Gripper 单位是 `m/s`。
@@ -188,6 +188,8 @@ ros2 run tf2_ros tf2_echo base_link gripper_center
     - 真机夹爪协议仍由厂家驱动使用固定原始速度 `5500`。厂家插件没有暴露夹爪速度参数，仓库也没有提供该值到 `m/s` 的换算关系。因此本项目目前只能控制夹爪的 MoveIt 规划时间，不能承诺真机夹爪协议层速度可调；在厂家提供接口或协议说明前应单独谨慎测试夹爪。
 
 `velocity_scaling_factor` 决定 MoveIt 轨迹的时间和速度；`speed_deg_s` 是真机厂家协议的速度。仿真只使用前者，真机两者都要保守设置。
+
+例如：`velocity_scaling_factor:=0.01` 时，Joint1～Joint5 的规划速度上限为 `0.05 rad/s`（约 `2.86 deg/s`），Joint6 为 `0.03 rad/s`（约 `1.72 deg/s`）；搭配 `speed_deg_s:=5.0` 可作为低速调试起点。实际运动速度需在真机上验证。
 
 ## 自定义控制后端：commander
 基于**多线程执行器、并行规划组、Action、自定义消息接口**实现控制后端。TODO:补充action名称及接口

@@ -51,8 +51,9 @@ Commander::Commander(const std::shared_ptr<rclcpp::Node> &node)
         "Velocity scaling configured: %.3f",
         velocity_scaling_factor);
 
-    // Reentrant 表示该回调组允许多个回调并发执行。
-    callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    // 三个 Action 的接收、取消回调依次执行；耗时规划仍在后台线程。
+    // 避免取消旧目标和接受新目标的回调同时操作机械臂。
+    callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
     // 创建 Action 服务端。
     // Action 收到请求后，会依次进入以下回调：
@@ -154,14 +155,14 @@ rclcpp_action::GoalResponse Commander::gripper_target_handle_goal(
         }
     }
 
-    bool expected = false;
-    if (!gripper_goal_active_.compare_exchange_strong(expected, true))
+    // 这里只检查标志位，不修改它：发送接受响应可能失败。
+    if (goal_active_)
     {
-        RCLCPP_WARN(node_->get_logger(), "A pose target is already running");
+        RCLCPP_WARN(node_->get_logger(), "A target is already running");
         return rclcpp_action::GoalResponse::REJECT;
     }
 
-    RCLCPP_INFO(node_->get_logger(), "Received goToPoseTarget goal");
+    RCLCPP_INFO(node_->get_logger(), "Received goToGripperTarget goal");
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
 }
 
@@ -169,9 +170,8 @@ rclcpp_action::CancelResponse Commander::gripper_target_handle_cancel(
     const std::shared_ptr<GoalHandleGripperTarget> goal_handle)
 {
     (void)goal_handle;
+    // 收到取消请求后停止当前动作，执行线程负责返回取消结果并清除标志位。
     RCLCPP_INFO(node_->get_logger(), "Received cancel request for goToGripperTarget");
-    // 请求 MoveIt 停止当前运动。
-    // execute() 稍后还会调用 canceled()，正式结束这个 Action 目标。
     gripper_->stop();
     return rclcpp_action::CancelResponse::ACCEPT;
 }
@@ -179,7 +179,31 @@ rclcpp_action::CancelResponse Commander::gripper_target_handle_cancel(
 void Commander::gripper_target_handle_accepted(
     const std::shared_ptr<GoalHandleGripperTarget> goal_handle)
 {
-    std::thread(&Commander::gripper_target_execute, this, goal_handle).detach();
+    // 接受响应已发送，才设置标志位，避免响应超时后标志位卡住。
+    // 如果两个目标几乎同时到达，只有一个能把 false 改成 true。
+    bool expected = false;
+    if (!goal_active_.compare_exchange_strong(expected, true))
+    {
+        auto result = std::make_shared<GripperTarget::Result>();
+        result->is_finish = false;
+        result->message = "Another target is running";
+        goal_handle->abort(result);
+        return;
+    }
+    // 在后台线程中规划和执行，不阻塞 Action 的其他回调。
+    try
+    {
+        std::thread(&Commander::gripper_target_execute, this, goal_handle).detach();
+    }
+    catch (const std::exception &exception)
+    {
+        // 如果线程没有启动，execute() 不会负责释放，这里需要自己释放。
+        goal_active_ = false;
+        auto result = std::make_shared<GripperTarget::Result>();
+        result->is_finish = false;
+        result->message = std::string("Failed to start goal thread: ") + exception.what();
+        goal_handle->abort(result);
+    }
 }
 
 void Commander::gripper_target_execute(const std::shared_ptr<GoalHandleGripperTarget> goal_handle)
@@ -201,7 +225,7 @@ void Commander::gripper_target_execute(const std::shared_ptr<GoalHandleGripperTa
         if (isCancelGripperRequested(goal_handle))
         {
             finishCanceledGripperGoal(goal_handle, result);
-            gripper_goal_active_ = false;
+            goal_active_ = false;
             return;
         }
 
@@ -215,7 +239,7 @@ void Commander::gripper_target_execute(const std::shared_ptr<GoalHandleGripperTa
         if (isCancelGripperRequested(goal_handle))
         {
             finishCanceledGripperGoal(goal_handle, result);
-            gripper_goal_active_ = false;
+            goal_active_ = false;
             return;
         }
 
@@ -260,7 +284,7 @@ void Commander::gripper_target_execute(const std::shared_ptr<GoalHandleGripperTa
     }
 
     // 本次目标已经结束，允许接收下一个目标。
-    gripper_goal_active_ = false;
+    goal_active_ = false;
 }
 
 std::pair<bool, std::string> Commander::goToGripperTarget(

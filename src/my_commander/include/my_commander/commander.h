@@ -200,9 +200,6 @@ private:
     std::shared_ptr<rclcpp_action::Server<GripperTarget>> action_gripper_target_server_;
     static constexpr double kBoundTol = 1e-5; // rad/m 容差，按需调
 
-    // true 表示当前已有目标正在执行。
-    // atomic_bool 可以安全地被 ROS 回调线程和后台执行线程同时访问。
+    // 三种目标共用一个标志位：true 表示正在处理目标。
     std::atomic_bool goal_active_{false};
-
-    std::atomic_bool gripper_goal_active_{false};
 };

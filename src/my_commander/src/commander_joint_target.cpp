@@ -134,10 +134,10 @@ rclcpp_action::GoalResponse Commander::joint_target_handle_goal(
         }
     }
     
-    bool expected = false;
-    if (!goal_active_.compare_exchange_strong(expected, true))
+    // 这里只检查标志位，不修改它：发送接受响应可能失败。
+    if (goal_active_)
     {
-        RCLCPP_WARN(node_->get_logger(), "A pose target is already running");
+        RCLCPP_WARN(node_->get_logger(), "A target is already running");
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -151,10 +151,8 @@ rclcpp_action::CancelResponse Commander::joint_target_handle_cancel(
         const std::shared_ptr<GoalHandleJointTarget> goal_handle)
 {
     (void)goal_handle;
+    // 收到取消请求后停止当前动作，执行线程负责返回取消结果并清除标志位。
     RCLCPP_INFO(node_->get_logger(), "Received cancel request for goToJointTarget");
-
-    // 请求 MoveIt 停止当前运动。
-    // execute() 稍后还会调用 canceled()，正式结束这个 Action 目标。
     arm_->stop();
     return rclcpp_action::CancelResponse::ACCEPT;
 }
@@ -163,9 +161,31 @@ rclcpp_action::CancelResponse Commander::joint_target_handle_cancel(
 void Commander::joint_target_handle_accepted(
         const std::shared_ptr<GoalHandleJointTarget> goal_handle)
 {
-    // MoveIt 的规划和执行可能耗时较长，所以放到新线程中执行。
-    // 这样 handle_accepted() 可以快速返回，不阻塞 ROS 2 的其他回调。
-    std::thread(&Commander::joint_target_execute, this, goal_handle).detach();
+    // 接受响应已发送，才设置标志位，避免响应超时后标志位卡住。
+    // 如果两个目标几乎同时到达，只有一个能把 false 改成 true。
+    bool expected = false;
+    if (!goal_active_.compare_exchange_strong(expected, true))
+    {
+        auto result = std::make_shared<JointTarget::Result>();
+        result->is_finish = false;
+        result->message = "Another target is running";
+        goal_handle->abort(result);
+        return;
+    }
+    // 在后台线程中规划和执行，不阻塞 Action 的其他回调。
+    try
+    {
+        std::thread(&Commander::joint_target_execute, this, goal_handle).detach();
+    }
+    catch (const std::exception &exception)
+    {
+        // 如果线程没有启动，execute() 不会负责释放，这里需要自己释放。
+        goal_active_ = false;
+        auto result = std::make_shared<JointTarget::Result>();
+        result->is_finish = false;
+        result->message = std::string("Failed to start goal thread: ") + exception.what();
+        goal_handle->abort(result);
+    }
 }
 
 
@@ -262,7 +282,7 @@ std::pair<bool, std::string> Commander::goToJointTarget(
     publishJointFeedback(
         goal_handle,
         JointTarget::Feedback::STAGE_PLANNING,
-        "Planning pose_target trajectory");
+        "Planning joint_target trajectory");
     
     
     std::map<std::string, double> joint_targets;
